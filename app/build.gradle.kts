@@ -5,6 +5,7 @@ plugins {
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.roborazzi)
+  alias(libs.plugins.secrets)
 }
 
 android {
@@ -91,6 +92,10 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
+  }
+  secrets {
+    propertiesFileName = ".env"
+    defaultPropertiesFileName = ".env.example"
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {

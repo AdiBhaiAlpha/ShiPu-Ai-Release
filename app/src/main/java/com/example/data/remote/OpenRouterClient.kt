@@ -1,6 +1,7 @@
 package com.example.data.remote
 
 import android.util.Log
+import com.shipu.ai.BuildConfig
 import com.example.data.model.GenerationErrorType
 import com.example.data.model.StreamEvent
 import kotlinx.coroutines.Dispatchers
@@ -45,20 +46,12 @@ class OpenRouterClient(
     companion object {
         private const val TAG = "OpenRouterClient"
         private const val API_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-        private const val ENCODED_KEY = "c2stb3ItdjEtYmU4YTQ3YmViZjJkN2YzM2M0NzYzYjhkNDM2OTQyNjZmMTQ0Y2I4MGM2MDhiZWY2NWMwMzlhN2I5YWJkN2JjNw=="
     }
 
     private val defaultApiKey: String
-        get() = try {
-            String(android.util.Base64.decode(ENCODED_KEY, android.util.Base64.DEFAULT), Charsets.UTF_8)
-        } catch (e: Throwable) {
-            try {
-                String(java.util.Base64.getDecoder().decode(ENCODED_KEY), Charsets.UTF_8)
-            } catch (e2: Throwable) {
-                ""
-            }
-        }
+        get() = BuildConfig.OPENROUTER_API_KEY.takeIf {
+            it.isNotBlank() && it != "your_openrouter_api_key_here"
+        }.orEmpty()
 
     data class ChatMessageInput(
         val role: String,
