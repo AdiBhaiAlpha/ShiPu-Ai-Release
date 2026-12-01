@@ -159,8 +159,8 @@ class AdminRepository(context: Context? = null) {
 
         db.adminAuditLogDao().insertLog(
             AdminAuditLogEntity(
-                action = "OpenRouter key rotated",
-                details = "Rotated OpenRouter API key ($masked)",
+                action = "Service credential rotated",
+                details = "Rotated service credential ($masked)",
                 userEmail = userEmail
             )
         )
@@ -172,8 +172,8 @@ class AdminRepository(context: Context? = null) {
         db.adminConfigDao().deleteConfig("openrouter_api_key")
         db.adminAuditLogDao().insertLog(
             AdminAuditLogEntity(
-                action = "OpenRouter key revoked",
-                details = "Revoked OpenRouter API key",
+                action = "Service credential revoked",
+                details = "Revoked service credential",
                 userEmail = userEmail
             )
         )

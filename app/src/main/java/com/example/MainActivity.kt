@@ -1,5 +1,6 @@
 package com.example
 
+import android.app.Application
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -10,17 +11,24 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
-import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.remote.getNamedFirestore
 import com.example.ui.screen.AuthScreen
 import com.example.ui.screen.MainChatScreen
 import com.example.ui.screen.SplashScreen
+import com.example.ui.screen.attemptAutoSignIn
 import com.example.ui.theme.ShiPuAiTheme
 import com.example.ui.viewmodel.AuthViewModel
 import com.example.ui.viewmodel.ChatViewModel
@@ -28,12 +36,11 @@ import com.example.ui.viewmodel.ChatViewModel
 /**
  * Main Activity entry point for ShiPu AI.
  * Handles edge-to-edge layout, Theme dynamic switching, startup SplashScreen animation,
- * and authenticated route switching.
+ * Credential Manager silent auto-login, and UID-scoped authenticated ChatViewModel routing.
  */
 class MainActivity : ComponentActivity() {
 
     private val authViewModel: AuthViewModel by viewModels()
-    private val chatViewModel: ChatViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -42,22 +49,29 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             Log.d("ShiPuAi_Startup", "ShiPuAI_STARTUP_04: Compose setContent BEGIN")
+            val context = LocalContext.current
+            val credentialManager = remember(context) { CredentialManager.create(context) }
             val authUiState by authViewModel.uiState.collectAsStateWithLifecycle()
-            val chatUiState by chatViewModel.uiState.collectAsStateWithLifecycle()
 
             var isSplashVisible by remember { mutableStateOf(true) }
+            var activeDarkTheme by remember { mutableStateOf(true) }
 
-            // Initialize chat user session when authenticated
-            LaunchedEffect(authUiState.isAuthenticated, authUiState.userId) {
-                if (authUiState.isAuthenticated && authUiState.userId != null) {
-                    Log.d("ShiPuAi_Startup", "ShiPuAI_STARTUP_05: Auth state authenticated for ${authUiState.userId}")
-                    chatViewModel.initUser(authUiState.userId!!)
-                } else if (!authUiState.isLoading) {
-                    Log.d("ShiPuAi_Startup", "ShiPuAI_STARTUP_05: Auth state unauthenticated (ready for login)")
+            // Attempt one-tap silent Google auto-sign-in for returning users when unauthenticated
+            LaunchedEffect(
+                authUiState.isAuthenticated,
+                authUiState.isLoading,
+                authUiState.hasAttemptedSilentSignIn
+            ) {
+                if (!authUiState.isAuthenticated &&
+                    !authUiState.isLoading &&
+                    !authUiState.hasAttemptedSilentSignIn
+                ) {
+                    Log.d("ShiPuAi_Startup", "ShiPuAI_STARTUP_05: Attempting silent Google auto sign-in")
+                    attemptAutoSignIn(context, authViewModel)
                 }
             }
 
-            ShiPuAiTheme(darkTheme = chatUiState.isDarkTheme) {
+            ShiPuAiTheme(darkTheme = activeDarkTheme) {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     Crossfade(
                         targetState = isSplashVisible,
@@ -70,18 +84,49 @@ class MainActivity : ComponentActivity() {
                             )
                         } else {
                             Crossfade(
-                                targetState = authUiState.isAuthenticated,
+                                targetState = authUiState.isAuthenticated && authUiState.userId != null,
                                 animationSpec = tween(durationMillis = 400),
                                 label = "auth_chat_transition"
                             ) { isAuthenticated ->
-                                if (isAuthenticated) {
-                                    MainChatScreen(
-                                        chatViewModel = chatViewModel,
-                                        chatUiState = chatUiState,
-                                        authUiState = authUiState,
-                                        onLogout = { authViewModel.logout() },
-                                        onDeleteAccount = { authViewModel.deleteAccount() }
-                                    )
+                                val uid = authUiState.userId
+                                if (isAuthenticated && uid != null) {
+                                    key(uid) {
+                                        val app = context.applicationContext as Application
+                                        val firestoreDb = remember(app) { getNamedFirestore(app) }
+                                        val chatViewModel: ChatViewModel = viewModel(
+                                            key = uid,
+                                            factory = viewModelFactory {
+                                                initializer {
+                                                    ChatViewModel(
+                                                        application = app,
+                                                        initialUserId = uid,
+                                                        firestoreDb = firestoreDb
+                                                    )
+                                                }
+                                            }
+                                        )
+                                        val chatUiState by chatViewModel.uiState.collectAsStateWithLifecycle()
+
+                                        LaunchedEffect(chatUiState.isDarkTheme) {
+                                            activeDarkTheme = chatUiState.isDarkTheme
+                                        }
+
+                                        MainChatScreen(
+                                            chatViewModel = chatViewModel,
+                                            chatUiState = chatUiState,
+                                            authUiState = authUiState,
+                                            onLogout = {
+                                                chatViewModel.clearSessionJobs()
+                                                authViewModel.logout(credentialManager)
+                                            },
+                                            onDeleteAccount = {
+                                                authViewModel.deleteAccount(
+                                                    credentialManager = credentialManager,
+                                                    onBeforeSignOut = { chatViewModel.clearSessionJobs() }
+                                                )
+                                            }
+                                        )
+                                    }
                                 } else {
                                     AuthScreen(
                                         authViewModel = authViewModel,
@@ -96,4 +141,3 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
-

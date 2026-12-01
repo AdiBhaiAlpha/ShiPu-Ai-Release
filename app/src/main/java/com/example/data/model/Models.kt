@@ -60,3 +60,10 @@ data class Session(
     val createdAt: Long = System.currentTimeMillis(),
     val expiresAt: Long = System.currentTimeMillis() + (30L * 24 * 60 * 60 * 1000) // 30 days
 )
+
+data class QueuedPrompt(
+    val id: String = "q_${UUID.randomUUID().toString().replace("-", "").take(10)}",
+    val text: String,
+    val isSteer: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
+)

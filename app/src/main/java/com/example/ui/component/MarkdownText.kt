@@ -50,6 +50,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ui.theme.BrandAccent
 import kotlinx.coroutines.delay
 
 /**
@@ -560,7 +561,7 @@ private fun parseFormattedText(text: String, textColor: Color): AnnotatedString 
                         val linkText = text.substring(cursor + 1, closeBracket)
                         withStyle(
                             SpanStyle(
-                                color = Color(0xFF2F81F7),
+                                color = BrandAccent,
                                 textDecoration = TextDecoration.Underline,
                                 fontWeight = FontWeight.Medium
                             )

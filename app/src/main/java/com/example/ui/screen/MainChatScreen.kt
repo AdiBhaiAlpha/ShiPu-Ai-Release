@@ -30,7 +30,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowDownward
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.LightMode
@@ -62,6 +61,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -72,6 +73,7 @@ import com.example.ui.component.ChatInputBar
 import com.example.ui.component.ChatMessageList
 import com.example.ui.component.EmptyChatView
 import com.example.ui.component.MemoryManagerDialog
+import com.example.ui.component.MorphyCmykBackdrop
 import com.example.ui.component.SidebarDrawerContent
 import com.example.ui.viewmodel.AuthUiState
 import com.example.ui.viewmodel.ChatUiState
@@ -96,7 +98,7 @@ fun MainChatScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    var inputPrompt by remember { mutableStateOf("") }
+    val inputPrompt = chatUiState.savedDraftPrompt
     var showMemoryModal by remember { mutableStateOf(false) }
     var showSettingsScreen by remember { mutableStateOf(false) }
     var showAdminScreen by remember { mutableStateOf(false) }
@@ -233,7 +235,10 @@ fun MainChatScreen(
         ModalNavigationDrawer(
             drawerState = drawerState,
             drawerContent = {
-                ModalDrawerSheet {
+                ModalDrawerSheet(
+                    drawerContainerColor = Color.Transparent,
+                    drawerTonalElevation = 0.dp
+                ) {
                     SidebarDrawerContent(
                         conversations = chatUiState.conversations,
                         activeConversationId = chatUiState.activeConversationId,
@@ -279,7 +284,8 @@ fun MainChatScreen(
                         onOpenAdmin = {
                             showAdminScreen = true
                             scope.launch { drawerState.close() }
-                        }
+                        },
+                        isDarkTheme = chatUiState.isDarkTheme
                     )
                 }
             }
@@ -290,42 +296,52 @@ fun MainChatScreen(
                     Column {
                         TopAppBar(
                             title = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = activeConv?.title ?: "ShiPu AI",
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-
-                                    Spacer(modifier = Modifier.width(10.dp))
-
-                                    // Clean ShiPu AI Branding Badge
+                                val convTitle = activeConv?.title
+                                if (convTitle.isNullOrBlank() || convTitle == "ShiPu AI") {
+                                    // Single ShiPu AI Branding Pill with Logo + Text
                                     Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.surface,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (chatUiState.isDarkTheme) Color.White.copy(alpha = 0.06f) else MaterialTheme.colorScheme.surface,
+                                        border = if (chatUiState.isDarkTheme) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Image(
                                                 painter = painterResource(id = com.shipu.ai.R.mipmap.ic_launcher),
-                                                contentDescription = null,
-                                                modifier = Modifier.size(14.dp)
+                                                contentDescription = "ShiPu AI Logo",
+                                                modifier = Modifier
+                                                    .size(18.dp)
+                                                    .clip(RoundedCornerShape(5.dp))
                                             )
-                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
                                             Text(
                                                 text = "ShiPu AI",
-                                                fontSize = 11.sp,
+                                                fontSize = 15.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
                                         }
+                                    }
+                                } else {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Image(
+                                            painter = painterResource(id = com.shipu.ai.R.mipmap.ic_launcher),
+                                            contentDescription = null,
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = convTitle,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                 }
                             },
@@ -384,14 +400,15 @@ fun MainChatScreen(
                     ) {
                         ChatInputBar(
                             inputPrompt = inputPrompt,
-                            onInputChanged = { inputPrompt = it },
-                            onSend = {
-                                val text = inputPrompt
-                                inputPrompt = ""
-                                chatViewModel.sendMessage(text)
+                            onInputChanged = { chatViewModel.updateDraftPrompt(it) },
+                            onSendText = { text, isSteer ->
+                                chatViewModel.sendMessage(text = text, isSteer = isSteer)
                             },
                             isStreaming = chatUiState.isStreaming,
-                            onStop = { chatViewModel.stopGeneration() }
+                            onStop = { chatViewModel.stopGeneration() },
+                            queuedPrompts = chatUiState.queuedPrompts,
+                            onPrioritizeSteer = { chatViewModel.prioritizeSteerPrompt(it) },
+                            onRemoveQueued = { chatViewModel.removeQueuedPrompt(it) }
                         )
                     }
                 }
@@ -402,6 +419,9 @@ fun MainChatScreen(
                         .padding(innerPadding)
                         .background(MaterialTheme.colorScheme.background)
                 ) {
+                    if (chatUiState.isDarkTheme) {
+                        MorphyCmykBackdrop()
+                    }
                     Column(modifier = Modifier.fillMaxSize()) {
 
                         // Error Banner
@@ -426,7 +446,7 @@ fun MainChatScreen(
                                         fontSize = 12.sp,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    if (chatUiState.lastFailedPrompt != null && !chatUiState.isStreaming) {
+                                    if (chatUiState.lastFailedPrompt != null && !chatUiState.isStreaming && chatUiState.generationState.isRetryable) {
                                         TextButton(
                                             onClick = { chatViewModel.retryLastFailed() },
                                             modifier = Modifier.testTag("retry_failed_generation_button")
@@ -478,7 +498,7 @@ fun MainChatScreen(
                             ) {
                                 EmptyChatView(
                                     onPromptSelected = { selectedPrompt ->
-                                        inputPrompt = selectedPrompt
+                                        chatViewModel.updateDraftPrompt(selectedPrompt)
                                     }
                                 )
                             }

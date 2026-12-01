@@ -309,7 +309,7 @@ fun AdminOverviewTab(uiState: com.example.ui.viewmodel.AdminUiState, onNavigateT
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 AdminStatCard(
-                    title = "OpenRouter API",
+                    title = "AI Engine",
                     value = if (uiState.apiKeyConfigured) "Connected" else "Not Set",
                     subtitle = uiState.apiKeyMasked,
                     modifier = Modifier.weight(1f),
@@ -417,7 +417,7 @@ fun AdminAiConfigTab() {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("Default Model", fontWeight = FontWeight.SemiBold)
-                    Text("openrouter/free (Gemini 2.5 Flash / Llama 3.3)", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("ShiPu Core Engine (Balanced Fast Mode)", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(modifier = Modifier.height(16.dp))
                     Text("Default Temperature", fontWeight = FontWeight.SemiBold)
                     Text("0.7 (Balanced creativity and accuracy)", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -590,8 +590,8 @@ fun AdminApiKeyTab(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            Text("OpenRouter API Key Security", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Text("Manage backend provider keys securely. Keys are never exposed in APK resources, Git, or plaintext logs.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Service Credential Security", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text("Manage backend engine credentials securely. Credentials are never exposed in plaintext logs.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
         item {
@@ -603,7 +603,7 @@ fun AdminApiKeyTab(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column {
-                            Text("OpenRouter API Status", fontWeight = FontWeight.SemiBold)
+                            Text("AI Engine Status", fontWeight = FontWeight.SemiBold)
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(if (apiKeyConfigured) "Connected" else "Not Configured", color = if (apiKeyConfigured) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
                         }
@@ -623,7 +623,7 @@ fun AdminApiKeyTab(
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             Button(onClick = onToggleInput, modifier = Modifier.weight(1f)) {
-                                Text(if (apiKeyConfigured) "Rotate API Key" else "Configure API Key")
+                                Text(if (apiKeyConfigured) "Rotate Credential" else "Configure Credential")
                             }
                             if (apiKeyConfigured) {
                                 OutlinedButton(onClick = onRevokeKey, colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
@@ -636,7 +636,7 @@ fun AdminApiKeyTab(
                             value = newKeyInput,
                             onValueChange = onKeyChanged,
                             modifier = Modifier.fillMaxWidth(),
-                            label = { Text("Enter OpenRouter API Key") },
+                            label = { Text("Enter Service Credential") },
                             singleLine = true,
                             visualTransformation = if (apiKeyVisible) VisualTransformation.None else PasswordVisualTransformation(),
                             trailingIcon = {

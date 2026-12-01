@@ -1,6 +1,5 @@
 package com.example.data.remote
 
-import android.util.Log
 import com.shipu.ai.BuildConfig
 import com.example.data.model.GenerationErrorType
 import com.example.data.model.StreamEvent
@@ -8,7 +7,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,31 +19,18 @@ import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.UUID
-import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 /**
- * Production-grade OpenRouter API streaming client.
- *
- * Features:
- * - Resilient SSE chunk parsing supporting multi-byte UTF-8, Bangla Unicode, markdown, and code blocks.
- * - Sane streaming timeouts (connect: 15s, read: 45s per chunk, call: unlimited for long responses).
- * - Distinct error classification (Network, Timeout, Rate Limit, Auth, Server, Parsing).
- * - Structured StreamEvent emission (Connecting, FirstToken, ChunkReceived, Completed, Failed).
- * - Zero emission of fake text markers like "[Stream interrupted]".
+ * Hardened streaming inference client with strict TLS, proxy bypass,
+ * and zero exposure of provider names, endpoints, or credential details.
  */
 class OpenRouterClient(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(0, TimeUnit.MILLISECONDS) // Unlimited for long streaming responses
-        .retryOnConnectionFailure(true)
-        .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
-        .build()
+    private val client: OkHttpClient = NetworkSecurityGuard.createHardenedClient()
 ) {
     companion object {
-        private const val TAG = "OpenRouterClient"
-        private const val API_URL = "https://openrouter.ai/api/v1/chat/completions"
+        private const val UNDER_DEV_MESSAGE = "This app is under development for a better experience."
+        private const val ENDPOINT_URL = "https://openrouter.ai/api/v1/chat/completions"
     }
 
     private val defaultApiKey: String
@@ -66,6 +51,19 @@ class OpenRouterClient(
         generationId: String = "gen_${UUID.randomUUID().toString().take(12)}",
         customApiKey: String? = null
     ): Flow<StreamEvent> = flow {
+        if (NetworkSecurityGuard.isLocalProxyCaptureActive()) {
+            emit(
+                StreamEvent.StreamFailed(
+                    generationId = generationId,
+                    partialContent = "",
+                    errorType = GenerationErrorType.AUTHENTICATION_FAILED,
+                    errorMessage = UNDER_DEV_MESSAGE,
+                    isRetryable = false
+                )
+            )
+            return@flow
+        }
+
         val apiKey = if (!customApiKey.isNullOrBlank()) customApiKey else defaultApiKey
 
         if (apiKey.isBlank()) {
@@ -74,7 +72,7 @@ class OpenRouterClient(
                     generationId = generationId,
                     partialContent = "",
                     errorType = GenerationErrorType.AUTHENTICATION_FAILED,
-                    errorMessage = "OpenRouter API key is missing or not configured.",
+                    errorMessage = UNDER_DEV_MESSAGE,
                     isRetryable = false
                 )
             )
@@ -82,11 +80,9 @@ class OpenRouterClient(
         }
 
         emit(StreamEvent.Connecting(generationId))
-        Log.d(TAG, "GENERATION_START id=$generationId model=$model")
 
         val jsonArray = JSONArray()
 
-        // Inject system prompt if provided
         if (!systemPrompt.isNullOrBlank()) {
             val sysObj = JSONObject().apply {
                 put("role", "system")
@@ -114,9 +110,10 @@ class OpenRouterClient(
         val requestBody = requestBodyJson.toString().toRequestBody(mediaType)
 
         val request = Request.Builder()
-            .url(API_URL)
+            .url(ENDPOINT_URL)
             .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("Content-Type", "application/json; charset=utf-8")
+            .addHeader("Cache-Control", "no-store")
             .addHeader("HTTP-Referer", "https://shipuai.app")
             .addHeader("X-Title", "ShiPu AI")
             .post(requestBody)
@@ -131,13 +128,8 @@ class OpenRouterClient(
             response = client.newCall(request).execute()
             val code = response.code
 
-            Log.d(TAG, "HTTP_RESPONSE_RECEIVED id=$generationId status=$code")
-
             if (!response.isSuccessful) {
-                val errBody = response.body?.string() ?: "HTTP $code"
-                val (errorType, isRetryable, userMessage) = classifyHttpError(code, errBody)
-
-                Log.e(TAG, "API_ERROR id=$generationId code=$code type=$errorType msg=$userMessage")
+                val (errorType, isRetryable, userMessage) = classifyHttpError(code)
                 emit(
                     StreamEvent.StreamFailed(
                         generationId = generationId,
@@ -158,8 +150,8 @@ class OpenRouterClient(
                         generationId = generationId,
                         partialContent = "",
                         errorType = GenerationErrorType.PARSING_ERROR,
-                        errorMessage = "Empty response body received from server.",
-                        isRetryable = true
+                        errorMessage = UNDER_DEV_MESSAGE,
+                        isRetryable = false
                     )
                 )
                 return@flow
@@ -172,7 +164,6 @@ class OpenRouterClient(
                 val line = rawLine.trim()
 
                 if (line.isEmpty() || line.startsWith(":")) {
-                    // Skip SSE comments / keepalives / empty lines
                     continue
                 }
 
@@ -180,7 +171,6 @@ class OpenRouterClient(
                     val dataContent = line.removePrefix("data:").trim()
 
                     if (dataContent == "[DONE]") {
-                        Log.d(TAG, "STREAM_COMPLETED id=$generationId totalChars=${accumulatedResponse.length} chunks=$chunkCount")
                         break
                     }
 
@@ -196,7 +186,6 @@ class OpenRouterClient(
                                     if (textChunk.isNotEmpty()) {
                                         if (!hasReceivedFirstToken) {
                                             hasReceivedFirstToken = true
-                                            Log.d(TAG, "FIRST_TOKEN id=$generationId")
                                             emit(StreamEvent.FirstTokenReceived(generationId))
                                         }
 
@@ -212,8 +201,8 @@ class OpenRouterClient(
                                     }
                                 }
                             }
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Skipping malformed SSE JSON chunk: ${e.message}")
+                        } catch (_: Exception) {
+                            // Ignore malformed streaming chunk silently
                         }
                     }
                 }
@@ -227,20 +216,27 @@ class OpenRouterClient(
                     tokenCount = chunkCount
                 )
             )
-
-        } catch (e: SocketTimeoutException) {
-            Log.e(TAG, "TIMEOUT id=$generationId partialLen=${accumulatedResponse.length}", e)
+        } catch (_: SSLException) {
+            emit(
+                StreamEvent.StreamFailed(
+                    generationId = generationId,
+                    partialContent = accumulatedResponse.toString(),
+                    errorType = GenerationErrorType.AUTHENTICATION_FAILED,
+                    errorMessage = UNDER_DEV_MESSAGE,
+                    isRetryable = false
+                )
+            )
+        } catch (_: SocketTimeoutException) {
             emit(
                 StreamEvent.StreamFailed(
                     generationId = generationId,
                     partialContent = accumulatedResponse.toString(),
                     errorType = GenerationErrorType.TIMEOUT,
-                    errorMessage = "The response took too long to stream.",
+                    errorMessage = "Response timed out. Please try again.",
                     isRetryable = true
                 )
             )
-        } catch (e: UnknownHostException) {
-            Log.e(TAG, "NETWORK_ERROR (DNS) id=$generationId", e)
+        } catch (_: UnknownHostException) {
             emit(
                 StreamEvent.StreamFailed(
                     generationId = generationId,
@@ -250,37 +246,34 @@ class OpenRouterClient(
                     isRetryable = true
                 )
             )
-        } catch (e: ConnectException) {
-            Log.e(TAG, "NETWORK_ERROR (Connect) id=$generationId", e)
+        } catch (_: ConnectException) {
             emit(
                 StreamEvent.StreamFailed(
                     generationId = generationId,
                     partialContent = accumulatedResponse.toString(),
                     errorType = GenerationErrorType.NETWORK_UNAVAILABLE,
-                    errorMessage = "Failed to connect to AI servers.",
+                    errorMessage = "Unable to connect right now. Please check your connection.",
                     isRetryable = true
                 )
             )
-        } catch (e: IOException) {
-            Log.e(TAG, "CONNECTION_INTERRUPTED id=$generationId partialLen=${accumulatedResponse.length}", e)
+        } catch (_: IOException) {
             emit(
                 StreamEvent.StreamFailed(
                     generationId = generationId,
                     partialContent = accumulatedResponse.toString(),
                     errorType = GenerationErrorType.CONNECTION_INTERRUPTED,
-                    errorMessage = "Connection interrupted while streaming.",
+                    errorMessage = "Connection interrupted. Please try again.",
                     isRetryable = true
                 )
             )
-        } catch (e: Exception) {
-            Log.e(TAG, "UNKNOWN_ERROR id=$generationId", e)
+        } catch (_: Exception) {
             emit(
                 StreamEvent.StreamFailed(
                     generationId = generationId,
                     partialContent = accumulatedResponse.toString(),
                     errorType = GenerationErrorType.UNKNOWN,
-                    errorMessage = "An unexpected error occurred during generation.",
-                    isRetryable = true
+                    errorMessage = UNDER_DEV_MESSAGE,
+                    isRetryable = false
                 )
             )
         } finally {
@@ -288,37 +281,32 @@ class OpenRouterClient(
         }
     }.flowOn(Dispatchers.IO)
 
-    private fun classifyHttpError(code: Int, errorBody: String): Triple<GenerationErrorType, Boolean, String> {
+    private fun classifyHttpError(code: Int): Triple<GenerationErrorType, Boolean, String> {
         return when (code) {
-            401 -> Triple(
+            401, 403 -> Triple(
                 GenerationErrorType.AUTHENTICATION_FAILED,
                 false,
-                "Authentication failed. Please verify the OpenRouter API key in settings."
-            )
-            403 -> Triple(
-                GenerationErrorType.AUTHENTICATION_FAILED,
-                false,
-                "Access forbidden. Your account does not have permission for this model."
+                UNDER_DEV_MESSAGE
             )
             429 -> Triple(
                 GenerationErrorType.RATE_LIMITED,
                 true,
-                "Rate limit exceeded. Please wait a moment before sending another message."
+                "Too many requests right now. Please wait a moment and try again."
             )
             400, 422 -> Triple(
                 GenerationErrorType.CLIENT_ERROR,
                 false,
-                "Invalid request format or model parameters."
+                UNDER_DEV_MESSAGE
             )
-            500, 502, 503, 504 -> Triple(
+            in 500..599 -> Triple(
                 GenerationErrorType.SERVER_ERROR,
-                true,
-                "AI service is temporarily unavailable (HTTP $code). Retrying may succeed."
+                false,
+                UNDER_DEV_MESSAGE
             )
             else -> Triple(
                 GenerationErrorType.UNKNOWN,
-                code in 500..599,
-                "AI service returned error HTTP $code."
+                false,
+                UNDER_DEV_MESSAGE
             )
         }
     }

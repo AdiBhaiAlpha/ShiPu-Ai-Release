@@ -1,21 +1,21 @@
 package com.example.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.graphics.Color
 
 private val DarkColorScheme = darkColorScheme(
     primary = BrandAccent,
-    onPrimary = Color.White,
+    onPrimary = DarkTextPrimary,
     primaryContainer = DarkSurfaceElevated,
     onPrimaryContainer = DarkTextPrimary,
-    secondary = DarkTextSecondary,
+    secondary = CmykMagentaInk,
     onSecondary = DarkTextPrimary,
     secondaryContainer = DarkSurfaceVariant,
     onSecondaryContainer = DarkTextPrimary,
+    tertiary = CmykYellowInk,
+    onTertiary = DarkBgPure,
     background = DarkBgPure,
     onBackground = DarkTextPrimary,
     surface = DarkSurface,
@@ -23,18 +23,20 @@ private val DarkColorScheme = darkColorScheme(
     surfaceVariant = DarkSurfaceVariant,
     onSurfaceVariant = DarkTextSecondary,
     outline = DarkBorderSubtle,
-    outlineVariant = DarkBorderSubtle.copy(alpha = 0.5f)
+    outlineVariant = DarkBorderSubtle.copy(alpha = 0.45f)
 )
 
 private val LightColorScheme = lightColorScheme(
     primary = BrandAccentDark,
-    onPrimary = Color.White,
+    onPrimary = LightSurface,
     primaryContainer = LightSurfaceElevated,
     onPrimaryContainer = LightTextPrimary,
-    secondary = LightTextSecondary,
-    onSecondary = LightTextPrimary,
+    secondary = CmykMagentaInk,
+    onSecondary = LightSurface,
     secondaryContainer = LightSurfaceVariant,
     onSecondaryContainer = LightTextPrimary,
+    tertiary = CmykYellowInk,
+    onTertiary = LightTextPrimary,
     background = LightBgPure,
     onBackground = LightTextPrimary,
     surface = LightSurface,
@@ -42,12 +44,12 @@ private val LightColorScheme = lightColorScheme(
     surfaceVariant = LightSurfaceVariant,
     onSurfaceVariant = LightTextSecondary,
     outline = LightBorderSubtle,
-    outlineVariant = LightBorderSubtle.copy(alpha = 0.5f)
+    outlineVariant = LightBorderSubtle.copy(alpha = 0.45f)
 )
 
 @Composable
 fun ShiPuAiTheme(
-    darkTheme: Boolean = true, // Default to refined, calm dark-first theme
+    darkTheme: Boolean = true, // Default to refined, calm CMYK ink dark-first theme
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
@@ -58,4 +60,3 @@ fun ShiPuAiTheme(
         content = content
     )
 }
-

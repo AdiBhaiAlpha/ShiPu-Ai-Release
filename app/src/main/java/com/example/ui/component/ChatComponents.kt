@@ -1,9 +1,14 @@
 package com.example.ui.component
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -14,6 +19,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,8 +30,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,14 +37,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Lightbulb
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Refresh
@@ -71,14 +78,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.shipu.ai.R
+import androidx.core.content.ContextCompat
 import com.example.data.model.Message
+import com.example.data.model.QueuedPrompt
 import com.example.ui.theme.DarkAssistantBubble
 import com.example.ui.theme.DarkUserBubble
 import com.example.ui.theme.LightAssistantBubble
 import com.example.ui.theme.LightUserBubble
+import com.shipu.ai.R
 
 @Composable
 fun ChatMessageItem(
@@ -524,88 +534,480 @@ fun EmptyChatView(
 fun ChatInputBar(
     inputPrompt: String,
     onInputChanged: (String) -> Unit,
-    onSend: () -> Unit,
+    onSendText: (text: String, isSteer: Boolean) -> Unit,
     isStreaming: Boolean,
     onStop: () -> Unit,
+    queuedPrompts: List<QueuedPrompt> = emptyList(),
+    onPrioritizeSteer: (String) -> Unit = {},
+    onRemoveQueued: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val voiceController = rememberVoiceInputController()
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            voiceController.startListening()
+        } else {
+            Toast.makeText(
+                context,
+                "Microphone permission is required for voice input.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    val startVoiceCapture: () -> Unit = {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            voiceController.startListening()
+        } else {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val stopVoiceToInputBox: () -> Unit = {
+        val captured = voiceController.stopForEditing()
+        if (captured.isNotBlank()) {
+            val merged = listOf(inputPrompt.trim(), captured)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+            onInputChanged(merged)
+        }
+    }
+
+    val sendVoiceDirectly: () -> Unit = {
+        val captured = voiceController.stopAndConsumeForSend()
+        val combined = listOf(inputPrompt.trim(), captured)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .trim()
+        if (combined.isNotBlank()) {
+            onInputChanged("")
+            onSendText(combined, false)
+        } else {
+            Toast.makeText(context, "Speak a message before sending", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.background,
         shadowElevation = 0.dp
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.Bottom
-        ) {
-            OutlinedTextField(
-                value = inputPrompt,
-                onValueChange = onInputChanged,
-                placeholder = {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Follow-up Prompt Queue & Steering Tray
+            AnimatedVisibility(visible = queuedPrompts.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text(
-                        "Message ShiPu AI...",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                        text = if (isStreaming) {
+                            "Queued (${queuedPrompts.size}) · Will send without interrupting AI"
+                        } else {
+                            "Queued (${queuedPrompts.size})"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                },
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("chat_input_field"),
-                shape = RoundedCornerShape(20.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    focusedTextColor = MaterialTheme.colorScheme.onSurface,
-                    unfocusedTextColor = MaterialTheme.colorScheme.onSurface
-                ),
-                maxLines = 5,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default)
-            )
-
-            Spacer(modifier = Modifier.width(8.dp))
-
-            if (isStreaming) {
-                IconButton(
-                    onClick = onStop,
-                    modifier = Modifier
-                        .padding(bottom = 6.dp)
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary)
-                        .testTag("stop_generation_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Stop,
-                        contentDescription = "Stop generation",
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    queuedPrompts.forEachIndexed { index, queued ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (queued.isSteer || index == 0)
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                                else
+                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (queued.isSteer)
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                                    else
+                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.8f)
+                                ) {
+                                    Text(
+                                        text = if (queued.isSteer) "Steer" else "#${index + 1}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (queued.isSteer)
+                                            MaterialTheme.colorScheme.primary
+                                        else
+                                            MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = queued.text,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (index > 0 || !queued.isSteer) {
+                                    IconButton(
+                                        onClick = { onPrioritizeSteer(queued.id) },
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("steer_queued_item_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.ArrowUpward,
+                                            contentDescription = "Steer to front of queue",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                                if (!isStreaming) {
+                                    IconButton(
+                                        onClick = {
+                                            onRemoveQueued(queued.id)
+                                            onSendText(queued.text, queued.isSteer)
+                                        },
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .testTag("dispatch_queued_item_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Send,
+                                            contentDescription = "Send queued prompt",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onRemoveQueued(queued.id) },
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .testTag("remove_queued_item_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Remove queued prompt",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
-            } else {
-                val hasText = inputPrompt.isNotBlank()
-                IconButton(
-                    onClick = onSend,
-                    enabled = hasText,
+            }
+
+            // Multilingual Voice Input Bar (EN / BN / HI / UR)
+            AnimatedVisibility(visible = voiceController.isListening || !voiceController.statusMessage.isNullOrBlank()) {
+                Surface(
                     modifier = Modifier
-                        .padding(bottom = 6.dp)
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (hasText) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                        )
-                        .testTag("send_message_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "Send message",
-                        tint = if (hasText) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                        modifier = Modifier.size(16.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (voiceController.isListening) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
                     )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (voiceController.isListening) {
+                                val pulseScale = 1f + (voiceController.rmsDb / 24f).coerceIn(0f, 0.45f)
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .scale(pulseScale)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.error)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                            }
+                            Text(
+                                text = when {
+                                    voiceController.statusMessage != null -> voiceController.statusMessage ?: ""
+                                    voiceController.combinedTranscript.isNotBlank() -> voiceController.combinedTranscript
+                                    else -> "Listening (${voiceController.selectedLanguage.displayName}) · Tap Stop to edit or Send"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            VoiceLanguageOption.entries.forEach { lang ->
+                                val isSelected = voiceController.selectedLanguage == lang
+                                Surface(
+                                    onClick = { voiceController.switchLanguage(lang) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surface,
+                                    border = if (isSelected) null else BorderStroke(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                    ),
+                                    modifier = Modifier.testTag("voice_lang_${lang.name.lowercase()}")
+                                ) {
+                                    Text(
+                                        text = lang.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary
+                                        else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Typing Box & Action Buttons
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                OutlinedTextField(
+                    value = inputPrompt,
+                    onValueChange = onInputChanged,
+                    placeholder = {
+                        Text(
+                            text = when {
+                                voiceController.isListening -> "Listening... Stop to edit or Send"
+                                isStreaming -> "Queue follow-up or steer AI..."
+                                else -> "Message ShiPu AI..."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    trailingIcon = {
+                        IconButton(
+                            onClick = {
+                                if (voiceController.isListening) {
+                                    stopVoiceToInputBox()
+                                } else {
+                                    startVoiceCapture()
+                                }
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("voice_input_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Mic,
+                                contentDescription = if (voiceController.isListening) {
+                                    "Stop voice recording and edit text"
+                                } else {
+                                    "Start voice input"
+                                },
+                                tint = if (voiceController.isListening) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("chat_input_field"),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                        focusedContainerColor = MaterialTheme.colorScheme.surface,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+                    ),
+                    maxLines = 5,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default)
+                )
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                when {
+                    voiceController.isListening -> {
+                        // Stop recording -> puts captured speech into the typing box for user editing
+                        IconButton(
+                            onClick = stopVoiceToInputBox,
+                            modifier = Modifier
+                                .padding(bottom = 4.dp)
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .testTag("voice_stop_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Stop,
+                                contentDescription = "Stop recording and edit in input box",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        // Send captured speech directly as a text message (or queue if streaming)
+                        IconButton(
+                            onClick = sendVoiceDirectly,
+                            modifier = Modifier
+                                .padding(bottom = 4.dp)
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                                .testTag("voice_send_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send voice message as text",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    isStreaming -> {
+                        val hasFollowUp = inputPrompt.isNotBlank()
+                        if (hasFollowUp) {
+                            // Steer next turn immediately without interrupting active AI reply
+                            IconButton(
+                                onClick = {
+                                    val followUp = inputPrompt
+                                    onInputChanged("")
+                                    onSendText(followUp, true)
+                                },
+                                modifier = Modifier
+                                    .padding(bottom = 4.dp)
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.secondaryContainer)
+                                    .testTag("steer_prompt_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ArrowUpward,
+                                    contentDescription = "Steer next response without interrupting AI",
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            // Queue follow-up prompt without interrupting AI
+                            IconButton(
+                                onClick = {
+                                    val followUp = inputPrompt
+                                    onInputChanged("")
+                                    onSendText(followUp, false)
+                                },
+                                modifier = Modifier
+                                    .padding(bottom = 4.dp)
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                                    .testTag("queue_prompt_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Queue follow-up without interrupting AI",
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+
+                        // Stop active AI generation
+                        IconButton(
+                            onClick = onStop,
+                            modifier = Modifier
+                                .padding(bottom = 4.dp)
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (hasFollowUp) MaterialTheme.colorScheme.surfaceVariant
+                                    else MaterialTheme.colorScheme.primary
+                                )
+                                .testTag("stop_generation_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Stop,
+                                contentDescription = "Stop AI generation",
+                                tint = if (hasFollowUp) MaterialTheme.colorScheme.onSurface
+                                else MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    else -> {
+                        val hasText = inputPrompt.isNotBlank()
+                        IconButton(
+                            onClick = {
+                                val msg = inputPrompt
+                                onInputChanged("")
+                                onSendText(msg, false)
+                            },
+                            enabled = hasText,
+                            modifier = Modifier
+                                .padding(bottom = 4.dp)
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (hasText) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                                )
+                                .testTag("send_message_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send message",
+                                tint = if (hasText) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
             }
         }

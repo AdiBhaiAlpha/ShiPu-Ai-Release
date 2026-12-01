@@ -148,11 +148,11 @@ class AdminViewModel(
                         apiKeyMasked = maskedKey,
                         auditLogs = logs,
                         isLoading = false,
-                        successMessage = "OpenRouter API key rotated securely"
+                        successMessage = "Service credential rotated securely"
                     )
                 }
             } else {
-                _uiState.update { it.copy(isLoading = false, errorMessage = "Failed to rotate API key") }
+                _uiState.update { it.copy(isLoading = false, errorMessage = "Failed to rotate credential") }
             }
         }
     }
@@ -170,11 +170,11 @@ class AdminViewModel(
                         apiKeyMasked = maskedKey,
                         auditLogs = logs,
                         isLoading = false,
-                        successMessage = "OpenRouter API key revoked"
+                        successMessage = "Service credential revoked"
                     )
                 }
             } else {
-                _uiState.update { it.copy(isLoading = false, errorMessage = "Failed to revoke API key") }
+                _uiState.update { it.copy(isLoading = false, errorMessage = "Failed to revoke credential") }
             }
         }
     }

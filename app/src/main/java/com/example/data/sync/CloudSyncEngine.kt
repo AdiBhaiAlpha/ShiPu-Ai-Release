@@ -4,9 +4,16 @@ import android.content.Context
 import android.util.Log
 import com.example.data.local.SessionManager
 import com.example.data.local.db.*
+import com.example.data.model.Conversation
+import com.example.data.model.Message
+import com.example.data.model.UserMemory
+import com.example.data.model.UserPreferences
 import com.example.data.remote.CloudSyncService
+import com.example.data.remote.FirestoreCloudSync
 import com.example.data.remote.model.PushSyncRequest
 import com.example.data.remote.model.SyncOperationPayload
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 sealed class SyncStatus {
     object Idle : SyncStatus()
@@ -28,20 +36,20 @@ sealed class SyncStatus {
 
 /**
  * CloudSyncEngine coordinates real-time and background bidirectional synchronization
- * between the local Room database cache and MongoDB Atlas cloud storage.
- *
- * It provides:
- * 1. Complete Cloud Restoration on App Reinstall / Fresh Login.
- * 2. Durable Outbox (sync_operations table) for complete offline reliability.
- * 3. Bidirectional push/pull delta sync with revision tracking and conflict resolution.
- * 4. Super Admin Global Configuration & Knowledge propagation to all client apps.
+ * between the local Room database cache and Cloud Firestore.
  */
 class CloudSyncEngine(
     context: Context? = null,
     private val cloudService: CloudSyncService = CloudSyncService.getInstance()
 ) {
-    private val db: AppDatabase by lazy { AppDatabase.getInstance(context) }
-    private val sessionManager: SessionManager? = context?.let { SessionManager(it) }
+    private val appContext: Context? = context?.applicationContext
+    private val db: AppDatabase by lazy { AppDatabase.getInstance(appContext) }
+    private val sessionManager: SessionManager? = appContext?.let { SessionManager(it) }
+    private val firestoreSync: FirestoreCloudSync? by lazy {
+        appContext?.let { ctx ->
+            runCatching { FirestoreCloudSync(ctx) }.getOrNull()
+        }
+    }
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val syncMutex = Mutex()
 
@@ -61,54 +69,101 @@ class CloudSyncEngine(
         }
     }
 
-    // ==========================================
-    // 1. UNINSTALL / REINSTALL RESTORATION FLOW
-    // ==========================================
+    private fun currentFirebaseUid(): String? =
+        runCatching { Firebase.auth.currentUser?.uid }.getOrNull()
 
-    /**
-     * Completely restores the user's persistent cloud state from MongoDB into the local Room database.
-     * Called automatically after successful login on any device.
-     */
-    suspend fun restoreUserData(userId: String, sessionToken: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun restoreUserDataFromFirestore(userId: String): Boolean = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             try {
-                Log.d(TAG, "Starting complete cloud state restoration for user: $userId")
+                val fs = firestoreSync ?: return@withContext false
+                if (currentFirebaseUid() != userId) return@withContext false
+
                 _syncStatus.value = SyncStatus.Restoring("Restoring your data from Cloud...")
 
-                // Fetch full user cloud state from MongoDB Atlas
-                val cloudState = cloudService.pullUserCloudState(userId, sessionToken)
+                // Push any unsynced local outbox operations before pulling remote state
+                pushPendingOperationsToFirestore(userId, fs)
 
-                // 1. Reconstruct User Profile
+                val stateResult = fs.fetchUserCloudState(userId)
+                val cloudState = stateResult.getOrElse { err ->
+                    _syncStatus.value = SyncStatus.Error(err.localizedMessage ?: "Cloud restore failed")
+                    return@withContext false
+                }
+
                 db.userDao().insertUser(UserEntity.fromUser(cloudState.user))
-
-                // 2. Reconstruct User Preferences & Personalized Instructions
                 db.userPreferencesDao().insertOrUpdatePreferences(
                     UserPreferencesEntity.fromUserPreferences(cloudState.preferences)
                 )
-
-                // 3. Reconstruct Conversations
                 for (conv in cloudState.conversations) {
                     db.conversationDao().insertConversation(ConversationEntity.fromConversation(conv))
                 }
-
-                // 4. Reconstruct Messages
                 for (msg in cloudState.messages) {
                     db.messageDao().insertMessage(MessageEntity.fromMessage(msg))
                 }
-
-                // 5. Reconstruct Long-term Memories
                 for (mem in cloudState.memories) {
                     db.userMemoryDao().insertMemory(UserMemoryEntity.fromUserMemory(mem))
                 }
 
-                // 6. Pull Admin Global State (System Prompts & Knowledge)
                 val globalState = cloudService.getGlobalCloudState()
                 db.systemPromptDao().savePrompt(globalState.systemPrompt)
                 for (knowledge in globalState.knowledgeList) {
                     db.knowledgeDao().insertOrUpdate(knowledge)
                 }
 
-                // 7. Update Local Sync Metadata
+                val existingMeta = db.syncMetadataDao().getMetadata(userId)
+                db.syncMetadataDao().insertOrUpdate(
+                    SyncMetadataEntity(
+                        userId = userId,
+                        lastSyncedAt = System.currentTimeMillis(),
+                        dataRevision = (existingMeta?.dataRevision ?: 0L) + 1L,
+                        conversationsRevision = cloudState.conversations.size.toLong(),
+                        messagesRevision = cloudState.messages.size.toLong(),
+                        memoriesRevision = cloudState.memories.size.toLong(),
+                        preferencesRevision = 1L,
+                        globalConfigRevision = globalState.globalConfigRevision,
+                        isInitialRestoreCompleted = true
+                    )
+                )
+
+                _syncStatus.value = SyncStatus.Synced()
+                true
+            } catch (e: Throwable) {
+                Log.e(TAG, "Error restoring Firestore cloud state for user $userId", e)
+                _syncStatus.value = SyncStatus.Error("Sync paused offline")
+                false
+            }
+        }
+    }
+
+    suspend fun restoreUserData(userId: String, sessionToken: String): Boolean = withContext(Dispatchers.IO) {
+        if (currentFirebaseUid() == userId && firestoreSync != null) {
+            return@withContext restoreUserDataFromFirestore(userId)
+        }
+
+        syncMutex.withLock {
+            try {
+                _syncStatus.value = SyncStatus.Restoring("Restoring your data from Cloud...")
+                val cloudState = cloudService.pullUserCloudState(userId, sessionToken)
+
+                db.userDao().insertUser(UserEntity.fromUser(cloudState.user))
+                db.userPreferencesDao().insertOrUpdatePreferences(
+                    UserPreferencesEntity.fromUserPreferences(cloudState.preferences)
+                )
+                for (conv in cloudState.conversations) {
+                    db.conversationDao().insertConversation(ConversationEntity.fromConversation(conv))
+                }
+                for (msg in cloudState.messages) {
+                    db.messageDao().insertMessage(MessageEntity.fromMessage(msg))
+                }
+                for (mem in cloudState.memories) {
+                    db.userMemoryDao().insertMemory(UserMemoryEntity.fromUserMemory(mem))
+                }
+
+                val globalState = cloudService.getGlobalCloudState()
+                db.systemPromptDao().savePrompt(globalState.systemPrompt)
+                for (knowledge in globalState.knowledgeList) {
+                    db.knowledgeDao().insertOrUpdate(knowledge)
+                }
+
                 val metadata = SyncMetadataEntity(
                     userId = userId,
                     lastSyncedAt = System.currentTimeMillis(),
@@ -122,9 +177,6 @@ class CloudSyncEngine(
                 )
                 db.syncMetadataDao().insertOrUpdate(metadata)
 
-                Log.d(TAG, "Successfully restored complete cloud state for $userId: " +
-                        "${cloudState.conversations.size} conversations, ${cloudState.messages.size} messages, " +
-                        "${cloudState.memories.size} memories")
                 _syncStatus.value = SyncStatus.Synced()
                 true
             } catch (e: Throwable) {
@@ -135,14 +187,6 @@ class CloudSyncEngine(
         }
     }
 
-    // ==========================================
-    // 2. OUTBOX ENQUEUE & OFFLINE QUEUEING
-    // ==========================================
-
-    /**
-     * Enqueues a persistent change into the local durable outbox table (sync_operations)
-     * and triggers an asynchronous cloud sync.
-     */
     suspend fun enqueueOperation(
         userId: String,
         entityType: String,
@@ -161,9 +205,6 @@ class CloudSyncEngine(
                 status = "PENDING"
             )
             db.syncOperationDao().insertOperation(op)
-            Log.d(TAG, "Enqueued sync operation: $entityType $operationType for $entityId")
-
-            // Trigger non-blocking cloud sync in background
             triggerBackgroundSync(userId)
         } catch (e: Throwable) {
             Log.e(TAG, "Error enqueuing sync operation", e)
@@ -171,37 +212,182 @@ class CloudSyncEngine(
     }
 
     fun triggerBackgroundSync(userId: String) {
-        val token = sessionManager?.getActiveToken() ?: return
+        val token = sessionManager?.getActiveToken() ?: currentFirebaseUid() ?: return
         syncScope.launch {
             syncUserData(userId, token)
         }
     }
 
-    // ==========================================
-    // 3. AUTOMATIC BIDIRECTIONAL SYNC (PUSH & PULL)
-    // ==========================================
+    private suspend fun pushPendingOperationsToFirestore(
+        userId: String,
+        fs: FirestoreCloudSync
+    ): Boolean {
+        val pendingOps = db.syncOperationDao().getPendingOperations(userId)
+        if (pendingOps.isEmpty()) return true
 
-    /**
-     * Performs a full bidirectional synchronization:
-     * 1. Pushes pending local outbox operations to MongoDB.
-     * 2. Pulls new cloud changes if cloud revision is newer.
-     * 3. Checks and propagates Super Admin global prompt and knowledge updates.
-     */
+        var allSucceeded = true
+        val completedIds = mutableListOf<String>()
+
+        for (op in pendingOps) {
+            val result = try {
+                when (op.entityType) {
+                    "CONVERSATION" -> {
+                        if (op.operationType == "DELETE") {
+                            fs.deleteConversation(userId, op.entityId)
+                        } else {
+                            val json = JSONObject(op.payloadJson)
+                            val conv = Conversation(
+                                conversationId = op.entityId,
+                                userId = userId,
+                                title = json.optString("title", "New Chat"),
+                                createdAt = json.optLong("createdAt", System.currentTimeMillis()),
+                                updatedAt = json.optLong("updatedAt", System.currentTimeMillis()),
+                                isPinned = json.optBoolean("isPinned", false),
+                                isArchived = json.optBoolean("isArchived", false)
+                            )
+                            fs.upsertConversation(userId, conv)
+                        }
+                    }
+
+                    "MESSAGE" -> {
+                        if (op.operationType == "DELETE") {
+                            fs.deleteMessage(userId, op.entityId)
+                        } else {
+                            val json = JSONObject(op.payloadJson)
+                            val convId = json.optString("conversationId")
+                            if (convId.isBlank()) {
+                                Result.success(Unit)
+                            } else {
+                                val msg = Message(
+                                    messageId = op.entityId,
+                                    conversationId = convId,
+                                    userId = userId,
+                                    role = json.optString("role", "user"),
+                                    content = json.optString("content", ""),
+                                    createdAt = json.optLong("createdAt", System.currentTimeMillis()),
+                                    tokenCount = json.optInt("tokenCount", 0)
+                                )
+                                fs.upsertMessage(userId, msg)
+                            }
+                        }
+                    }
+
+                    "MEMORY" -> {
+                        if (op.operationType == "DELETE") {
+                            fs.deleteMemory(userId, op.entityId)
+                        } else {
+                            val json = JSONObject(op.payloadJson)
+                            val mem = UserMemory(
+                                memoryId = op.entityId,
+                                userId = userId,
+                                fact = json.optString("fact", ""),
+                                category = json.optString("category", "general"),
+                                sourceMessageId = if (json.isNull("sourceMessageId")) null else json.optString("sourceMessageId"),
+                                createdAt = json.optLong("createdAt", System.currentTimeMillis()),
+                                updatedAt = json.optLong("updatedAt", System.currentTimeMillis())
+                            )
+                            fs.upsertMemory(userId, mem)
+                        }
+                    }
+
+                    "PREFERENCES" -> {
+                        val json = JSONObject(op.payloadJson)
+                        val prefs = UserPreferences(
+                            userId = userId,
+                            theme = json.optString("theme", "dark"),
+                            defaultModel = json.optString("defaultModel", "openrouter/free"),
+                            temperature = json.optDouble("temperature", 0.7).toFloat(),
+                            maxTokens = json.optInt("maxTokens", 2048),
+                            customSystemPrompt = json.optString("customSystemPrompt", ""),
+                            autoMemoryEnabled = json.optBoolean("autoMemoryEnabled", true),
+                            updatedAt = json.optLong("updatedAt", System.currentTimeMillis())
+                        )
+                        fs.upsertPreferences(userId, prefs)
+                    }
+
+                    else -> Result.success(Unit)
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+
+            if (result.isSuccess) {
+                completedIds.add(op.operationId)
+            } else {
+                allSucceeded = false
+            }
+        }
+
+        if (completedIds.isNotEmpty()) {
+            db.syncOperationDao().deleteOperations(completedIds)
+        }
+        return allSucceeded
+    }
+
     suspend fun syncUserData(userId: String, sessionToken: String): Boolean = withContext(Dispatchers.IO) {
+        if (currentFirebaseUid() == userId && firestoreSync != null) {
+            if (syncMutex.isLocked) return@withContext true
+            return@withContext syncMutex.withLock {
+                try {
+                    _syncStatus.value = SyncStatus.Syncing
+                    val fs = firestoreSync!!
+                    val pushedAll = pushPendingOperationsToFirestore(userId, fs)
+                    val localMeta = db.syncMetadataDao().getMetadata(userId)
+
+                    // Only pull/overwrite local DB if all pending local writes were flushed cleanly
+                    if (pushedAll) {
+                        val cloudState = fs.fetchUserCloudState(userId).getOrNull()
+                        if (cloudState != null) {
+                            for (conv in cloudState.conversations) {
+                                db.conversationDao().insertConversation(ConversationEntity.fromConversation(conv))
+                            }
+                            for (msg in cloudState.messages) {
+                                db.messageDao().insertMessage(MessageEntity.fromMessage(msg))
+                            }
+                            for (mem in cloudState.memories) {
+                                db.userMemoryDao().insertMemory(UserMemoryEntity.fromUserMemory(mem))
+                            }
+                            if (localMeta == null || !localMeta.isInitialRestoreCompleted) {
+                                db.userPreferencesDao().insertOrUpdatePreferences(
+                                    UserPreferencesEntity.fromUserPreferences(cloudState.preferences)
+                                )
+                            }
+                            db.syncMetadataDao().insertOrUpdate(
+                                SyncMetadataEntity(
+                                    userId = userId,
+                                    lastSyncedAt = System.currentTimeMillis(),
+                                    dataRevision = (localMeta?.dataRevision ?: 0L) + 1L,
+                                    conversationsRevision = cloudState.conversations.size.toLong(),
+                                    messagesRevision = cloudState.messages.size.toLong(),
+                                    memoriesRevision = cloudState.memories.size.toLong(),
+                                    preferencesRevision = 1L,
+                                    globalConfigRevision = localMeta?.globalConfigRevision ?: 1L,
+                                    isInitialRestoreCompleted = true
+                                )
+                            )
+                        }
+                    }
+
+                    _syncStatus.value = SyncStatus.Synced()
+                    pushedAll
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Firestore sync paused (offline/retry later): ${e.message}")
+                    _syncStatus.value = SyncStatus.Synced()
+                    false
+                }
+            }
+        }
+
         if (syncMutex.isLocked) {
-            Log.d(TAG, "Sync already in progress, skipping duplicate trigger")
             return@withContext true
         }
 
         syncMutex.withLock {
             try {
                 _syncStatus.value = SyncStatus.Syncing
-                Log.d(TAG, "Starting bidirectional sync for $userId")
 
-                // Step A: Push local outbox operations to Cloud
                 val pendingOps = db.syncOperationDao().getPendingOperations(userId)
                 if (pendingOps.isNotEmpty()) {
-                    Log.d(TAG, "Pushing ${pendingOps.size} pending operations to MongoDB Cloud")
                     val payloads = pendingOps.map {
                         SyncOperationPayload(
                             operationId = it.operationId,
@@ -226,16 +412,18 @@ class CloudSyncEngine(
                     if (pushResponse.success) {
                         val completedIds = pendingOps.map { it.operationId }
                         db.syncOperationDao().deleteOperations(completedIds)
-                        Log.d(TAG, "Successfully pushed outbox and cleared ${completedIds.size} operations")
                     }
                 }
 
-                // Step B: Pull Cloud Manifest & Delta Changes
-                val cloudManifest = cloudService.getCloudManifest(userId, sessionToken)
+                val cloudManifest = try {
+                    cloudService.getCloudManifest(userId, sessionToken)
+                } catch (_: SecurityException) {
+                    _syncStatus.value = SyncStatus.Synced()
+                    return@withContext true
+                }
                 val localMetadata = db.syncMetadataDao().getMetadata(userId)
 
-                if (localMetadata == null || !localMetadata.isInitialRestoreCompleted) {
-                    // Rebuild entire local DB from cloud
+                if (localMetadata == null || !localMetadata.isInitialRestoreCompleted || cloudManifest.dataRevision > localMetadata.dataRevision) {
                     val cloudState = cloudService.pullUserCloudState(userId, sessionToken)
                     for (conv in cloudState.conversations) {
                         db.conversationDao().insertConversation(ConversationEntity.fromConversation(conv))
@@ -246,43 +434,20 @@ class CloudSyncEngine(
                     for (mem in cloudState.memories) {
                         db.userMemoryDao().insertMemory(UserMemoryEntity.fromUserMemory(mem))
                     }
-                    db.userPreferencesDao().insertOrUpdatePreferences(
-                        UserPreferencesEntity.fromUserPreferences(cloudState.preferences)
-                    )
-                } else if (cloudManifest.dataRevision > localMetadata.dataRevision) {
-                    Log.d(TAG, "Cloud data revision (${cloudManifest.dataRevision}) > Local (${localMetadata.dataRevision}), pulling deltas")
-                    val cloudState = cloudService.pullUserCloudState(userId, sessionToken)
-
-                    // Merge conversations
-                    for (conv in cloudState.conversations) {
-                        db.conversationDao().insertConversation(ConversationEntity.fromConversation(conv))
-                    }
-                    // Merge messages (append-only)
-                    for (msg in cloudState.messages) {
-                        db.messageDao().insertMessage(MessageEntity.fromMessage(msg))
-                    }
-                    // Merge memories
-                    for (mem in cloudState.memories) {
-                        db.userMemoryDao().insertMemory(UserMemoryEntity.fromUserMemory(mem))
-                    }
-                    // Merge preferences
                     db.userPreferencesDao().insertOrUpdatePreferences(
                         UserPreferencesEntity.fromUserPreferences(cloudState.preferences)
                     )
                 }
 
-                // Step C: Check Global Admin Configuration Revision (System Prompt & Knowledge)
                 val globalState = cloudService.getGlobalCloudState()
                 val currentLocalGlobalRev = localMetadata?.globalConfigRevision ?: 0L
                 if (globalState.globalConfigRevision > currentLocalGlobalRev) {
-                    Log.d(TAG, "Newer Global Admin Configuration detected (${globalState.globalConfigRevision} > $currentLocalGlobalRev). Updating local cache.")
                     db.systemPromptDao().savePrompt(globalState.systemPrompt)
                     for (knowledge in globalState.knowledgeList) {
                         db.knowledgeDao().insertOrUpdate(knowledge)
                     }
                 }
 
-                // Update local metadata
                 val updatedMetadata = SyncMetadataEntity(
                     userId = userId,
                     lastSyncedAt = System.currentTimeMillis(),
@@ -297,7 +462,6 @@ class CloudSyncEngine(
                 db.syncMetadataDao().insertOrUpdate(updatedMetadata)
 
                 _syncStatus.value = SyncStatus.Synced()
-                Log.d(TAG, "Bidirectional sync completed successfully for $userId")
                 true
             } catch (e: Throwable) {
                 Log.e(TAG, "Sync failed for user $userId", e)
@@ -307,3 +471,4 @@ class CloudSyncEngine(
         }
     }
 }
+

@@ -27,7 +27,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
@@ -75,6 +74,7 @@ import androidx.compose.ui.unit.sp
 import com.shipu.ai.R
 import com.example.data.model.UserMemory
 import com.example.data.model.UserPreferences
+import com.example.ui.component.AboutDeveloperSection
 import com.example.ui.viewmodel.AuthUiState
 import com.example.ui.viewmodel.ChatUiState
 import com.example.ui.viewmodel.ChatViewModel
@@ -545,6 +545,11 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            // SECTION 7: ABOUT DEVELOPER
+            AboutDeveloperSection()
 
             Spacer(modifier = Modifier.height(32.dp))
         }
