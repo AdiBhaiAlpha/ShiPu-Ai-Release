@@ -6,10 +6,12 @@ import com.example.data.model.GenerationState
 import com.example.data.model.GenerationStatus
 import com.example.data.model.SearchMatchType
 import com.example.data.model.StreamEvent
+import com.example.data.remote.CredentialVault
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.MessageDigest
 
 class StreamingReliabilityTest {
 
@@ -68,5 +70,18 @@ class StreamingReliabilityTest {
         assertEquals("Kotlin Architecture", result.conversationTitle)
         assertEquals(SearchMatchType.MESSAGE_ASSISTANT, result.matchType)
         assertTrue(result.snippetText.contains("StateFlow"))
+    }
+
+    @Test
+    fun testCredentialVaultDecryption() {
+        val resolved = CredentialVault.resolveCredential()
+        assertEquals(73, resolved.length)
+        val digestHex = MessageDigest.getInstance("SHA-256")
+            .digest(resolved.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        assertEquals(
+            "1c8d2f2e8d3adf25151c0fc5aad3416d0f1cc154118ebacbd7af30276345b5d4",
+            digestHex
+        )
     }
 }

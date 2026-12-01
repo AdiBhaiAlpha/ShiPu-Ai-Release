@@ -1,6 +1,5 @@
 package com.example.data.remote
 
-import com.shipu.ai.BuildConfig
 import com.example.data.model.GenerationErrorType
 import com.example.data.model.StreamEvent
 import kotlinx.coroutines.Dispatchers
@@ -34,9 +33,7 @@ class OpenRouterClient(
     }
 
     private val defaultApiKey: String
-        get() = BuildConfig.OPENROUTER_API_KEY.takeIf {
-            it.isNotBlank() && it != "your_openrouter_api_key_here"
-        }.orEmpty()
+        get() = CredentialVault.resolveCredential()
 
     data class ChatMessageInput(
         val role: String,
